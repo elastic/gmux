@@ -106,6 +106,27 @@ func (l *chanListener) Accept() (net.Conn, error) {
 	}
 }
 
+type singleConnListener struct {
+	conn     net.Conn
+	accepted bool
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+	if l.accepted {
+		return nil, io.EOF
+	}
+	l.accepted = true
+	return l.conn, nil
+}
+
+func (l *singleConnListener) Close() error {
+	return nil
+}
+
+func (l *singleConnListener) Addr() net.Addr {
+	return gmuxAddr{}
+}
+
 type gmuxAddr struct{}
 
 func (gmuxAddr) Network() string {
