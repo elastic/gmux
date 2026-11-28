@@ -36,27 +36,35 @@ import (
 )
 
 func TestGetConnHandlerUsesBackendInitialSettings(t *testing.T) {
-	defaultSettings, err := backendInitialSettings(new(http2.Server))
-	require.NoError(t, err)
+	defaultSettings := probeInitialSettings(t, &http.Server{})
 
-	conf := &http2.Server{
+	conf := &http.HTTP2Config{
 		MaxConcurrentStreams: 7,
 		MaxReadFrameSize:     1 << 20,
 	}
-	customSettings, err := backendInitialSettings(conf)
-	require.NoError(t, err)
+	customSettings := probeInitialSettings(t, &http.Server{HTTP2: conf})
 	require.NotEmpty(t, customSettings)
 	require.NotEqual(t, defaultSettings, customSettings, "custom server should emit different initial SETTINGS")
 	require.Contains(t, customSettings, http2.Setting{
 		ID:  http2.SettingMaxConcurrentStreams,
-		Val: conf.MaxConcurrentStreams,
+		Val: uint32(conf.MaxConcurrentStreams),
 	})
 	require.Contains(t, customSettings, http2.Setting{
 		ID:  http2.SettingMaxFrameSize,
-		Val: conf.MaxReadFrameSize,
+		Val: uint32(conf.MaxReadFrameSize),
 	})
 
 	assertGetConnHandlerInitialSettings(t, customSettings)
+}
+
+func probeInitialSettings(t testing.TB, srv *http.Server) []http2.Setting {
+	t.Helper()
+	bridge, err := newServerBridge(srv, 0)
+	require.NoError(t, err)
+	t.Cleanup(bridge.shutdown)
+	settings, err := backendInitialSettings(bridge.probeServe)
+	require.NoError(t, err)
+	return settings
 }
 
 func TestHandleH2KeepsSettingsConsistentDuringRequest(t *testing.T) {
@@ -64,15 +72,15 @@ func TestHandleH2KeepsSettingsConsistentDuringRequest(t *testing.T) {
 		MaxConcurrentStreams: 7,
 		MaxReadFrameSize:     1 << 20,
 	}
-	initialSettings, err := backendInitialSettings(conf)
-	require.NoError(t, err)
+	cfg := mergeHTTP2Config(nil, conf)
+	initialSettings := probeInitialSettings(t, &http.Server{HTTP2: &cfg})
 	require.NotEmpty(t, initialSettings)
 
 	testServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("content-type", "text/plain")
 		_, _ = io.WriteString(w, "ok")
 	}))
-	_, err = ConfigureServer(testServer.Config, conf)
+	_, err := ConfigureServer(testServer.Config, conf)
 	require.NoError(t, err)
 	testServer.EnableHTTP2 = true
 	testServer.StartTLS()
@@ -128,10 +136,12 @@ func TestHandleH2KeepsSettingsConsistentDuringRequest(t *testing.T) {
 }
 
 func BenchmarkBackendInitialSettings(b *testing.B) {
-	defaultConf := new(http2.Server)
+	bridge, err := newServerBridge(&http.Server{}, 0)
+	require.NoError(b, err)
+	b.Cleanup(bridge.shutdown)
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		_, err := backendInitialSettings(defaultConf)
+		_, err := backendInitialSettings(bridge.probeServe)
 		require.NoError(b, err)
 	}
 }
@@ -142,7 +152,6 @@ func assertGetConnHandlerInitialSettings(t *testing.T, initialSettings []http2.S
 	defer clientConn.Close()
 
 	m := &mux{
-		http2Server:     new(http2.Server),
 		grpcListener:    newChanListener(),
 		initialSettings: append([]http2.Setting(nil), initialSettings...),
 	}
@@ -180,6 +189,10 @@ type recordingConn struct {
 	net.Conn
 	mu  sync.Mutex
 	buf bytes.Buffer
+}
+
+func (c *recordingConn) ConnectionState() tls.ConnectionState {
+	return c.Conn.(*tls.Conn).ConnectionState()
 }
 
 func (c *recordingConn) Read(p []byte) (int, error) {
